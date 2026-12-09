@@ -1,0 +1,120 @@
+name: Build & Publish syspulse .deb to Nexus (APT)
+
+on:
+  push:
+    branches: ["release"]
+  workflow_dispatch:
+
+env:
+  APT_DIST: stable      # distribution, совпадает с настройкой Nexus
+  APT_COMPONENT: main   # component, совпадает с настройкой Nexus
+  MSYS_NO_PATHCONV: "1" # Git Bash на Windows не должен «портить» пути в docker
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-publish-verify:
+    runs-on: self-hosted # self-hosted раннер, настроенный в Практике №3
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── 1. Сборка статического бинарника ─────────────────────────────
+      - name: Build static Linux binary
+        run: |
+          docker build --progress=plain --target build -t syspulse-build .
+          echo "✅ Static binary built (CGO_ENABLED=0, linux/amd64)"
+
+      # ── 2. Упаковка в .deb ───────────────────────────────────────────
+      - name: Package as .deb
+        id: pack
+        run: |
+          set -euo pipefail
+          # Версию берём напрямую из кода, чтобы избежать рассинхронизации
+          VER=$(sed -n 's/^const Version = "\([0-9][0-9.]*\)".*/\1/p' main.go)
+          echo "Building package syspulse version ${VER}"
+          echo "pkg_ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "deb_path=dist/syspulse_${VER}_amd64.deb" >> "$GITHUB_OUTPUT"
+
+          docker build --progress=plain --target package -t syspulse-pkg .
+
+          rm -rf dist && mkdir -p dist
+          docker rm -f syspulse-extract >/dev/null 2>&1 || true
+          docker create --name syspulse-extract syspulse-pkg >/dev/null
+          docker cp syspulse-extract:/out/. dist/
+          docker rm syspulse-extract >/dev/null
+          ls -lh dist/
+
+      # ── 3. Публикация в Nexus (APT deploy) ───────────────────────────
+      - name: Upload .deb to Nexus (APT deploy)
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          DEB_PATH: ${{ steps.pack.outputs.deb_path }}
+        run: |
+          set -euo pipefail
+          # Hosted APT принимает пакет через HTTP POST в корень репозитория.
+          # Distribution (stable) задана в настройках репозитория.
+          curl --fail --silent --show-error \
+            --user "${NEXUS_USER}:${NEXUS_PASSWORD}" \
+            -H "Content-Type: multipart/form-data" \
+            --data-binary "@${DEB_PATH}" \
+            "http://${NEXUS_HOST}:8081/repository/syspulse/"
+          echo "✅ Package $(basename "${DEB_PATH}") deployed to Nexus APT repository 'syspulse'."
+
+      # ── 4. Верификация установки через apt в чистом Ubuntu ──────────
+      - name: Verify install via apt in Ubuntu container
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          APT_GPG_PUBKEY: ${{ secrets.APT_GPG_PUBKEY }}
+          EXPECTED_VERSION: ${{ steps.pack.outputs.pkg_ver }}
+        run: |
+          set -euo pipefail
+          echo "🧪 Installing syspulse from Nexus inside a clean ubuntu:22.04..."
+          docker run --rm \
+            -e NEXUS_HOST -e APT_GPG_PUBKEY -e EXPECTED_VERSION \
+            -e APT_DIST -e APT_COMPONENT \
+            ubuntu:22.04 bash -c '
+              set -euo pipefail
+              REPO="http://${NEXUS_HOST}:8081/repository/syspulse/"
+
+              # Если задан секрет APT_GPG_PUBKEY - проверяем подпись репозитория,
+              # иначе (учебный режим) отключаем проверку через trusted=yes
+              if [ -n "${APT_GPG_PUBKEY:-}" ]; then
+                mkdir -p /etc/apt/keyrings
+                printf "%s\n" "${APT_GPG_PUBKEY}" > /etc/apt/keyrings/syspulse.asc
+                OPT="signed-by=/etc/apt/keyrings/syspulse.asc"
+              else
+                OPT="trusted=yes"
+              fi
+              echo "deb [${OPT}] ${REPO} ${APT_DIST} ${APT_COMPONENT}" \
+                > /etc/apt/sources.list.d/syspulse.list
+
+              # Метаданные в Nexus обновляются сразу после загрузки, но
+              # на всякий случай делаем до трёх попыток
+              for i in 1 2 3; do
+                if apt-get update && apt-get install -y syspulse; then break; fi
+                echo "retry ${i}/3..."; sleep 5
+              done
+
+              echo "---- package info ----"
+              dpkg -s syspulse | grep -E "^(Package|Version|Architecture)"
+              echo "---- run app ----"
+              syspulse --version
+              syspulse --version | grep -q "syspulse ${EXPECTED_VERSION}"
+              syspulse
+            '
+          echo "✅ Verification passed: syspulse installed from Nexus and runs correctly."
+
+      # ── 5. Артефакты (для аудита) ────────────────────────────────────
+      - name: Save .deb as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: syspulse-deb
+          path: dist/*.deb
+          retention-days: 7
+          if-no-files-found: warn
